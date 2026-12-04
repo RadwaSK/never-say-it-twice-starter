@@ -141,8 +141,12 @@ def observation(root, data):
     if set(data) - allowed:
         raise Rejected("unknown fields; nothing was stored")
     scope = data.get("scope") or {}
-    if not isinstance(scope, dict) or set(scope) - {"paths", "task", "actions"}:
-        raise Rejected("scope accepts only paths, task and actions")
+    if not isinstance(scope, dict) or set(scope) - {"paths", "task", "actions",
+                                                    "whole_project"}:
+        raise Rejected("scope accepts only paths, task, actions and whole_project")
+    whole = scope.get("whole_project", False)
+    if not isinstance(whole, bool):
+        raise Rejected("scope.whole_project must be true or false")
     key = text_field(data, "key", 80, required=True).lower()
     if not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", key):
         raise Rejected("key must be a short dotted topic name")
@@ -152,7 +156,8 @@ def observation(root, data):
     actions = scope.get("actions") or []
     if not isinstance(actions, list) or any(a not in ACTIONS for a in actions):
         raise Rejected("scope actions may only be read, edit or run")
-    paths = sorted({relative_path(root, p) for p in list_field(scope, "paths", 8, 200)} - {"."})
+    named = {relative_path(root, p) for p in list_field(scope, "paths", 8, 200)}
+    paths = sorted(named - {"."})
     session = data.get("session_id")
     if not (isinstance(session, str) and (
             re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", session)
@@ -169,6 +174,8 @@ def observation(root, data):
                    "source": text_field(data, "source", 120, default="user prompt")},
         "keywords": list_field(data, "keywords", 8, 30),
     }
+    if (whole or "." in named) and not paths and not rule["scope"]["task"]:
+        rule["scope"]["whole_project"] = True
     if actions:
         rule["scope"]["actions"] = sorted(set(actions))
     forbid = prohibition(root, data.get("forbid"))
@@ -346,6 +353,28 @@ def retire(store, rule):
     return found[-1]
 
 
+def keep_applicability(new, old):
+    """For a restated claim: rewording where it applies is not a new decision."""
+    task = old.get("task", "")
+    if old.get("whole_project") and not new["paths"]:
+        new["task"], new["whole_project"] = "", True
+    elif not new["task"] or words(new["task"]) & words(task):
+        new["task"] = task
+    if new["task"]:
+        new.pop("whole_project", None)
+
+
+def require_applicability(root, data):
+    """A decision from the session must say where it applies, so the record can show it."""
+    rule = observation(root, data)
+    scope = rule["scope"]
+    if rule["status"] != "ended" and not (scope["paths"] or scope["task"]
+                                          or scope.get("whole_project")):
+        raise Rejected("say where this applies, then call again: scope.task (the kind of work, "
+                       "e.g. 'reprint notes'), scope.paths (files or folders), or "
+                       "scope.whole_project=true only if it covers all work in this project")
+
+
 def record(root, data):
     """The only durable write of a rule. Returns (outcome, rule)."""
     rule = observation(root, data)  # validate fully before creating anything
@@ -384,7 +413,7 @@ def record(root, data):
             for name in ("speaker", "rationale"):
                 if rule[name] == NOT_STATED:
                     rule[name] = old[name]
-            rule["scope"]["task"] = rule["scope"]["task"] or old["scope"].get("task", "")
+            keep_applicability(rule["scope"], old["scope"])
             if "actions" in old["scope"]:
                 rule["scope"].setdefault("actions", old["scope"]["actions"])
             for name in ("until", "forbid"):
@@ -965,7 +994,8 @@ GUIDE = (
     "(load it with ToolSearch if deferred) before finishing your reply; no special command is "
     "needed from them. status=candidate for an idea still being weighed. Record nothing for "
     "questions, one-off requests, or discussion quoted from elsewhere that the user did not adopt. "
-    "Limit scope.paths to the files or folders it was said about. For a temporary rule set until "
+    "Always say where it applies: scope.task for the kind of work it is about, scope.paths for "
+    "the files or folders it was said about, or scope.whole_project=true if it covers all work. For a temporary rule set until "
     "to the checkable signal in this project (release tag, version file, config marker, file, "
     "merged branch); inspect the project if needed, and use kind=stated when none fits. When the "
     "user says an agreement is over, record status=ended with its key. "
@@ -1150,10 +1180,15 @@ SCHEMA = {
         "speaker": string("Name or role of who decided, exactly as given; 'user' for the user's own. "
                           "Omit if unknown."),
         "rationale": string("The reason actually given. Omit if none was given."),
-        "scope": {"type": "object", "additionalProperties": False, "properties": {
+        "scope": {"type": "object", "additionalProperties": False,
+                  "description": "Where it applies. Required unless status=ended: give task, "
+                                 "paths or whole_project.",
+                  "properties": {
             "paths": {"type": "array", "items": {"type": "string"},
                       "description": "Project-relative files or folders it is limited to."},
-            "task": string("Kind of work it is limited to, a few words."),
+            "task": string("Kind of work it is about, a few words, e.g. 'reprint notes'."),
+            "whole_project": {"type": "boolean",
+                              "description": "true only if it covers all work in this project."},
             "actions": {"type": "array", "items": {"type": "string", "enum": list(ACTIONS)},
                         "description": "Set only if limited to reading, editing or running."}}},
         "keywords": {"type": "array", "items": {"type": "string"},
@@ -1220,6 +1255,7 @@ def call_tool(arguments, name="remember"):
             return explain(root), False
         if name == "instruction":
             return edit_instruction(root, arguments), False
+        require_applicability(root, arguments)
         outcome, rule = record(root, arguments)
         text = "%s %s in %s/%s\n%s" % (outcome, rule["id"], STORE_DIR, STORE_NAME, describe(rule))
         if rule["status"] in ("agreed", "retired"):

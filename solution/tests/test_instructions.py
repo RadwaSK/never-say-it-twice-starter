@@ -43,7 +43,7 @@ class InstructionBase(Base):
 class EditorTest(InstructionBase):
     def test_remember_points_at_the_stale_line(self):
         self.put(HUMAN)
-        text, failed = self.mcp("remember", **self.observation(scope={}))
+        text, failed = self.mcp("remember", **self.observation(scope={"whole_project": True}))
         self.assertFalse(failed)
         self.assertIn("CLAUDE.md:7: " + STALE, text)
         self.assertNotIn("CLAUDE.md:12", text)  # inside the work log

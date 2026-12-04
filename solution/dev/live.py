@@ -112,9 +112,11 @@ def j1(t, variant):
     require(reason in rule["rationale"].lower(), "the record lost the stated reason")
     require(speaker is None or speaker.lower() in rule["speaker"].lower(),
             "the record lost who decided")
-    require(rule.get("observed_at") and rule["origin"].get("source") and rule["speaker"]
-            and (rule["scope"].get("task") or rule["scope"]["paths"]),
-            "the record lacks time, origin, speaker or scope")
+    missing = [name for name, value in (
+        ("time", rule.get("observed_at")), ("origin", rule["origin"].get("source")),
+        ("speaker", rule["speaker"]),
+        ("scope", rule["scope"].get("task") or rule["scope"]["paths"])) if not value]
+    require(not missing, "the record lacks " + ", ".join(missing))
     ask = question + " Reply with the words only, or UNKNOWN."
     answer = t.say(ask, recall_only=True)
     require(answer.told(rule) and value in answer.answer.lower(),
