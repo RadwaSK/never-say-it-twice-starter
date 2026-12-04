@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/projectdna.py\" hook", "timeout": 10}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/projectdna.py\" hook", "timeout": 10}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "mcp__plugin_never-say-it-twice_memory__remember",
+       "hooks": [{"type": "command", "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/projectdna.py\" hook", "timeout": 10}]}
+    ]
+  }
+}

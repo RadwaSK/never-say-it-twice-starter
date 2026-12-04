@@ -1,5 +1,6 @@
 {
   "name": "never-say-it-twice",
   "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "description": "ProjectDNA: local project memory. Records who agreed a decision and why, and recalls it when a later session works in its scope.",
+  "author": { "name": "Radwa Khattab" }
 }

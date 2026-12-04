@@ -1,11 +1,12 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "Radwa Khattab" },
+  "description": "ProjectDNA, a Claude Code plugin for local project memory.",
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "ProjectDNA: local project memory that records decisions with their reason, origin and scope."
     }
   ]
 }
