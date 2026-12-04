@@ -19,6 +19,7 @@ ROOT_FILES = ("CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md")
 MARKER = re.compile(r"\s*<!-- pdna:([a-z0-9._-]+)#(r\d+) -->")
 BULLET = re.compile(r"^(\s*(?:[-*+]|\d+[.)])\s+)")
 TMP_PREFIX = ".pdna-edit-"
+PROTECTED = re.compile(r"(?ms)^[ \t]*<work-log>.*?</work-log>")
 
 
 class EditError(Exception):
@@ -111,6 +112,40 @@ def editable(lines):
         if text and not text.startswith((">", "#")):
             open_lines.append(index)
     return open_lines
+
+
+def alters_protected(root, tool, given, cwd):
+    """Name of the instruction file whose <work-log> section this edit would change, or None."""
+    if tool not in ("Edit", "Write", "MultiEdit") or not isinstance(given, dict) \
+            or not isinstance(given.get("file_path"), str):
+        return None
+    try:
+        path = (Path(cwd or root) / given["file_path"]).resolve()
+        name = path.relative_to(root).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if path.name not in ("CLAUDE.md", "CLAUDE.local.md") and not name.startswith(".claude/rules/"):
+        return None
+    data = read(root, name)
+    if not data:
+        return None
+    before = data.decode("utf-8").replace("\r\n", "\n")
+    if tool == "Write":
+        after = given.get("content")
+    else:
+        after = before
+        edits = given.get("edits") if tool == "MultiEdit" else [given]
+        for edit in edits if isinstance(edits, list) else []:
+            old = edit.get("old_string") if isinstance(edit, dict) else None
+            new = edit.get("new_string") if isinstance(edit, dict) else None
+            if not (isinstance(old, str) and old and isinstance(new, str)):
+                return None
+            after = after.replace(old.replace("\r\n", "\n"), new.replace("\r\n", "\n"),
+                                  -1 if edit.get("replace_all") else 1)
+    if not isinstance(after, str):
+        return None
+    held = PROTECTED.findall(before)
+    return name if held and PROTECTED.findall(after.replace("\r\n", "\n")) != held else None
 
 
 def plain(line):

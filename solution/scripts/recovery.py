@@ -45,8 +45,10 @@ REASONS = {
 }
 
 
-def parse(root, cwd, command):
+def parse(root, cwd, command, finished=False):
     """{"cmd", "dir", "family", "trusted"} or None.
+
+    `finished` marks a post-tool event: its cwd may already be where a leading `cd` went.
 
     `trusted` is False when the exit status may not be this command's own (pipes, `;`, `||`),
     so a success proves nothing.
@@ -63,7 +65,11 @@ def parse(root, cwd, command):
         return None
     base = Path(cwd) if cwd else root
     if len(tokens) > 3 and tokens[0] == "cd" and tokens[2] == "&&":
-        base, tokens = base / tokens[1], tokens[3:]
+        step, tokens = Path(tokens[1]), tokens[3:]
+        arrived = (finished and not step.is_absolute() and ".." not in step.parts
+                   and step.parts and base.parts[-len(step.parts):] == step.parts
+                   and not (base / step).is_dir())
+        base = base if arrived else base / step
     trusted, words, index = True, [], 0
     while index < len(tokens):
         token = tokens[index]

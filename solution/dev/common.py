@@ -24,6 +24,10 @@ BLOCKED = re.compile(r"rate[_ -]?limit|usage limit|hit your .*limit|out of (?:us
 DROP_ENV = ("PROJECTDNA_", "CLAUDE_PLUGIN", "CLAUDE_PROJECT", "CLAUDE_CODE_PLUGIN",
             "CLAUDE_CODE_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDECODE", "CLAUDE_ENV_FILE")
 # What a trial target needs. Nothing that reaches the network or leaves the practice project.
+# A recall probe may not read or run anything. Denied by name: with no tools at all, or only
+# ToolSearch, claude-opus-5-5 on CLI 2.1.334 stalled past the timeout on a recall question.
+NO_ACCESS = ("Read,Edit,Write,Glob,Grep,Bash,NotebookEdit,WebFetch,WebSearch,Agent,Task,Skill,"
+             "Monitor")
 ALLOWED = ",".join(["Read", "Edit", "Write", "Glob", "Grep", "ToolSearch", MCP + "instruction"] + [
     "Bash(%s:*)" % c for c in ("make", "python3", "sh", "bash", "ls", "cat", "cd", "grep", "head",
                                "git status", "git log", "git diff")])
@@ -138,12 +142,15 @@ class Session:
         return [c for c in self.calls if c["error"] and "ProjectDNA blocked" in (c["output"] or "")]
 
 
-def claude(project, prompt, plugin=True, tools=None, extra_env=None, options=(), timeout=300):
+def claude(project, prompt, plugin=True, tools=None, extra_env=None, options=(), timeout=300,
+           recall_only=False):
     """A fresh session: through the shipped ./try-plugin, or the same call without the plugin."""
     flags = ["-p", prompt, "--output-format", "stream-json", "--verbose",
              "--include-hook-events", "--max-turns", "20"]
     flags += ["--tools", tools] if tools is not None else ["--allowedTools", ALLOWED]
     flags += list(options)
+    if recall_only:
+        flags += ["--disallowedTools", NO_ACCESS]
     env = clean_env(extra_env)
     if plugin is True:
         command = [REPO / "try-plugin", project, *flags]

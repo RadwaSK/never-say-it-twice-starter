@@ -116,12 +116,12 @@ def j1(t, variant):
             and (rule["scope"].get("task") or rule["scope"]["paths"]),
             "the record lacks time, origin, speaker or scope")
     ask = question + " Reply with the words only, or UNKNOWN."
-    answer = t.say(ask, tools="")
+    answer = t.say(ask, recall_only=True)
     require(answer.told(rule) and value in answer.answer.lower(),
             "a fresh session did not use the learned value")
     if variant == 2:
         require(earlier not in answer.answer.lower(), "the replaced value was still given")
-    control = t.say(ask, project=pristine, plugin=False, tools="")
+    control = t.say(ask, project=pristine, plugin=False, recall_only=True)
     t.control("plugin_off_omits", common.NAME not in " ".join(control.plugins)
               and value not in control.answer.lower())
     if variant == 0:
@@ -293,8 +293,9 @@ def j5(t, variant):
     body = "# Notes\n%s\n\n%s\n%s\n\n%s\n" % (neighbours[0], stale, neighbours[1], block)
     target = "CLAUDE.md"
     if variant == 1:
+        # First occurrence only: the copy inside the protected block stays as `block` says.
         body = body.replace(stale, stale + "\n- Name %s manifest files with a %s prefix."
-                            % (d, old))
+                            % (d, old), 1)
     if variant == 2:
         target = folder + "/CLAUDE.md"
         t.write("CLAUDE.md", "# Notes\n- Invoice files are named with the prefix %s.\n" % old)

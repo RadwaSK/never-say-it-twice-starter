@@ -593,7 +593,8 @@ def command_of(root, event):
     if event.get("tool_name") != "Bash" or not isinstance(given, dict) \
             or given.get("run_in_background"):
         return None
-    entry = recovery.parse(root, event.get("cwd"), given.get("command"))
+    entry = recovery.parse(root, event.get("cwd"), given.get("command"),
+                           finished=str(event.get("hook_event_name")).startswith("PostToolUse"))
     if entry and (looks_sensitive(entry["cmd"]) or looks_sensitive(entry["dir"])):
         return None
     return entry
@@ -998,6 +999,14 @@ def before_tool(event):
             rules = current(root)
         except Rejected:
             broken = True  # written instructions still apply
+    name = instructions.alters_protected(root, event.get("tool_name"), event.get("tool_input"),
+                                         event.get("cwd"))
+    if name:
+        return {"permissionDecision": "deny", "permissionDecisionReason":
+                "ProjectDNA kept %s as it was: this edit would change its <work-log> section, "
+                "which is protected. Leave every line inside it, even an outdated one, and make "
+                "the change outside it only. Tell the user; they can edit that section "
+                "themselves." % name}
     verdict = guard(root, event, rules)
     if verdict and "permissionDecision" in verdict:
         return verdict
