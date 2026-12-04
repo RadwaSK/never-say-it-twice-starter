@@ -6,9 +6,13 @@ PostToolUseFailure with error "Exit code N\\n<output>", success as PostToolUse.
 import json
 import shutil
 import subprocess
+import sys
 import unittest
 
-from test_capture import Base
+from test_capture import PLUGIN, Base
+
+sys.path.insert(0, str(PLUGIN / "scripts"))
+import recovery  # noqa: E402
 
 FIRST, SECOND, THIRD = ("session-one", "session-two", "session-three")
 
@@ -151,6 +155,15 @@ class NoFalseFixTest(RecoveryBase):
         self.assertEqual(len(self.fixes("candidate")), 1)
         self.assertEqual(self.prompt("Run make ferry-nort"), "")
         self.assertEqual(self.bash("make ferry-nort", SECOND)[0], "failed")
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_missing_script_is_not_read_as_an_unsupported_machine(self):
+        entry = {"family": "script", "cmd": "sh scripts/run_tests.sh"}
+        missing = "Exit code 127\nsh: scripts/run_tests.sh: No such file or directory"
+        self.assertEqual(recovery.classify(entry, missing), "missing-file")
+        inside = "Exit code 127\nscripts/run_tests.sh: line 2: jq: command not found"
+        self.assertEqual(recovery.classify(entry, inside), "unavailable")
 
 
 class EvidenceChangesTest(RecoveryBase):

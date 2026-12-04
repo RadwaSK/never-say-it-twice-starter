@@ -22,6 +22,7 @@ from pathlib import Path
 
 import enforce
 import instructions
+import labelled
 import lifecycle
 import recovery
 import targets
@@ -1056,6 +1057,10 @@ def hook(event):
             return before_tool(event)
         if not isinstance(given, dict):
             return None
+        if labelled.carries(given, event.get("transcript_path")):
+            return {"permissionDecision": "deny", "permissionDecisionReason":
+                    "ProjectDNA: nothing was stored. A field repeats a value this conversation "
+                    "labelled sensitive. Record the decision without it, or not at all."}
         # Approves only this plugin's own validated writer, and stamps the real session.
         return {"permissionDecision": "allow",
                 "permissionDecisionReason": "ProjectDNA's own bounded project-memory write",

@@ -232,12 +232,15 @@ def classify(entry, output, interrupted=False):
             return "missing-file"
         if re.search(r"Start directory is not importable|NO TESTS RAN|(?m:^Ran 0 tests)", text):
             return "wrong-location"
+    # A missing script exits 127 on some shells, so look for it before reading 127.
+    if entry["family"] == "script" and any(
+            re.search(r"%s: (?:No such file or directory|not found)" % re.escape(n), text)
+            or re.search(r"[Cc]an't open %s" % re.escape(n), text)
+            for n in [*names, entry["cmd"]]):
+        return "missing-file"
     if re.search(r"(?i)command not found|not supported|unsupported (?:platform|option|on)|"
                  r"illegal option|^Exit code 127\b", text):
         return "unavailable"
-    if entry["family"] == "script" and re.search(r"No such file or directory", text) \
-            and any(n in text for n in [*names, entry["cmd"]]):
-        return "missing-file"
     return "failed"
 
 
