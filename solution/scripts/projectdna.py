@@ -20,12 +20,16 @@ import time
 from pathlib import Path
 
 import lifecycle
+import recovery
 import targets
 
 STORE_DIR = ".projectdna"
 STORE_NAME = "memory.json"
 LOCK_NAME = "memory.lock"
 SEEN_NAME = "sessions.json"
+FAILED_NAME = "failures.json"
+MAX_FAILURES = 12
+FAILURE_TTL = 3600
 MAX_SESSIONS = 20
 ACTIONS = ("read", "edit", "run")
 TMP_PREFIX = ".memory-"
@@ -268,8 +272,21 @@ def paths_of(rule):
             and ".." not in p.split("/")]
 
 
+def now_utc():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def evaluate(root, rule):
+    if "recovery" not in rule:
+        return lifecycle.evaluate(root, rule, storable)
+    try:
+        return recovery.revalidate(root, rule, now_utc())
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 def refresh(root, store):
-    return [lifecycle.evaluate(root, r, storable) for r in store["rules"]].count(True)
+    return [evaluate(root, r) for r in store["rules"]].count(True)
 
 
 def current(root):
@@ -347,7 +364,7 @@ def record(root, data):
                     and dict(rule["scope"], paths=[]) == dict(old["scope"], paths=[])
                     and rule.get("until") == old.get("until")):
                 return "unchanged", old
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now = now_utc()
         number = 1 + max((int(r["id"][1:]) for r in rules), default=0)
         rule = dict(id="r%d" % number, observed_at=now, **rule)
         replaced = [r for r in peers if rule["status"] == "agreed" or r is old]
@@ -417,6 +434,8 @@ def within(path, parent):
 
 def relevance(rule, named, prompt, said):
     """0 means do not mention this rule."""
+    if "recovery" in rule:
+        return recovery_relevance(rule, named, prompt)
     scope = paths_of(rule)
     mentioned = any(
         re.search(r"(?<![\w/-])(?:\./)?%s(?![\w-])" % re.escape(p), prompt) for p in scope
@@ -433,6 +452,18 @@ def relevance(rule, named, prompt, said):
         return 10 + len(said & (topic | body))
     shared = said & (topic | body)
     return len(shared) if len(shared) >= 2 and said & topic else 0
+
+
+def recovery_relevance(rule, named, prompt):
+    """A command fix matters when the prompt names a command or asks for that kind of run."""
+    pair = rule["recovery"]
+    if any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(pair[s]["cmd"]), prompt)
+           for s in ("bad", "good")):
+        return 10
+    folders = [pair[s]["dir"] for s in ("bad", "good") if pair[s]["dir"]]
+    if named and folders and not any(within(n, f) or within(f, n) for n in named for f in folders):
+        return 0
+    return 2 if recovery.asked_for(prompt) & set(pair.get("intents", [])) else 0
 
 
 def recall(root, prompt, cwd=None, rules=None):
@@ -494,7 +525,7 @@ def sessions(root):
     return {}
 
 
-def remember_session(root, session, shown=(), off=None, reset=False):
+def remember_session(root, session, shown=(), off=None, reset=False, redirected=None):
     with contextlib.suppress(OSError, Rejected):
         with locked(root) as folder:
             every = sessions(root)
@@ -504,10 +535,219 @@ def remember_session(root, session, shown=(), off=None, reset=False):
             entry["shown"] = sorted(set(entry.get("shown", [])) | set(shown))
             if off is not None:
                 entry["other_work"] = sorted(off)
+            if redirected:
+                entry["redirected"] = dict(entry.get("redirected") or {}, **redirected)
             every[session] = entry
             while len(every) > MAX_SESSIONS:
                 del every[next(iter(every))]
             save(folder, {"sessions": every}, SEEN_NAME)
+
+
+# ---------------------------------------------------------------- learning from tool results
+
+def failures(root):
+    """Recent unresolved failures: safe command, folder and class. Never any output."""
+    path = root / STORE_DIR / FAILED_NAME
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        if not path.is_symlink() and path.stat().st_size <= MAX_STORE:
+            oldest = time.time() - FAILURE_TTL
+            return [f for f in json.loads(path.read_text(encoding="utf-8"))["failures"]
+                    if f["time"] >= oldest]
+    return []
+
+
+def command_of(root, event):
+    given = event.get("tool_input")
+    if event.get("tool_name") != "Bash" or not isinstance(given, dict) \
+            or given.get("run_in_background"):
+        return None
+    entry = recovery.parse(root, event.get("cwd"), given.get("command"))
+    if entry and (looks_sensitive(entry["cmd"]) or looks_sensitive(entry["dir"])):
+        return None
+    return entry
+
+
+def same_run(a, b):
+    return a["cmd"] == b["cmd"] and a["dir"] == b["dir"]
+
+
+def brief(entry):
+    return {n: entry[n] for n in ("cmd", "dir", "family")}
+
+
+def retire_recovery(rule, evidence):
+    rule["status"] = "retired"
+    rule["retired"] = {"by": "recovery", "final": True, "at": now_utc(), "evidence": evidence}
+
+
+def add_recovery(store, bad, good, verdict, why, session, events):
+    """Keep one record per failed command and folder; newer evidence supersedes."""
+    status = "agreed" if verdict == "verified" else "candidate"
+    rules = store["rules"]
+    peers = [r for r in rules if "recovery" in r and r["status"] in ("agreed", "candidate")
+             and same_run(r["recovery"]["bad"], bad)]
+    if any(r["status"] == status and same_run(r["recovery"]["good"], good) for r in peers):
+        return None
+    if status == "candidate" and any(r["status"] == "agreed" for r in peers):
+        return None
+    number = 1 + max((int(r["id"][1:]) for r in rules), default=0)
+    here, there = recovery.where(good["dir"]), recovery.where(bad["dir"])
+    claim = ("Run `%s` from %s; do not use `%s` from %s." % (good["cmd"], here, bad["cmd"], there)
+             if status == "agreed" else
+             "Unconfirmed: `%s` from %s may replace `%s`." % (good["cmd"], here, bad["cmd"]))
+    slug = re.sub(r"[^a-z0-9]+", "-", (bad["dir"] + " " + bad["cmd"]).lower()).strip("-")[:60]
+    rule = {
+        "id": "r%d" % number, "observed_at": now_utc(), "key": "recovery." + slug,
+        "claim": claim, "status": status, "speaker": "observed tool results",
+        "rationale": "`%s` failed in %s because %s; `%s` then passed in %s (linked: %s)"
+                     % (bad["cmd"], there, recovery.REASONS[bad["class"]], good["cmd"], here, why),
+        "scope": {"paths": [good["dir"]] if good["dir"] else [], "task": "",
+                  "actions": ["run"]},
+        "origin": {"event": "tool failure then success", "session_id": session,
+                   "source": "Bash PostToolUseFailure and PostToolUse hooks"},
+        "keywords": bad["intents"],
+        "recovery": {"bad": brief(bad), "good": brief(good), "class": bad["class"],
+                     "intents": sorted(set(bad["intents"]) | set(good["intents"])),
+                     "events": events},
+    }
+    for old in peers:
+        old["status"] = "superseded"
+        old["superseded_by"] = rule["id"]
+        rule["supersedes"] = old["id"]
+    rules.append(rule)
+    while len(rules) > MAX_RULES:
+        inactive = next((r for r in rules if r["status"] != "agreed"), None)
+        if inactive is None:
+            return None
+        rules.remove(inactive)
+    return rule
+
+
+def event_id(event):
+    value = event.get("tool_use_id")
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value) else ""
+
+
+def after_tool(event):
+    """Remember a lasting failure, or connect a success to one. Context only."""
+    root = project_root(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
+    entry = command_of(root, event)
+    if not entry:
+        return None
+    failed = event.get("hook_event_name") == "PostToolUseFailure"
+    interrupted = bool(event.get("is_interrupt"))
+    response = event.get("tool_response")
+    response = response if isinstance(response, dict) else {}
+    if failed:
+        kind = recovery.classify(entry, event.get("error"), interrupted)
+    elif response.get("interrupted") or response.get("backgroundTaskId"):
+        return None
+    elif not entry["trusted"]:
+        kind = recovery.masked_failure(
+            entry, "%s\n%s" % (response.get("stdout", ""), response.get("stderr", "")))
+        if not kind:
+            return None
+        failed = True
+    else:
+        kind = None
+    if failed and not kind:
+        return None
+    if not failed and not (root / STORE_DIR).is_dir():
+        return None
+    session, ident = session_key(event.get("session_id")), event_id(event)
+    learned = None
+    load(root)  # refuse a damaged or symlinked store before creating anything
+    with locked(root) as folder:
+        store = load(root)
+        pending = failures(root)
+        before = json.dumps([store, pending])
+        active = [r for r in store["rules"] if "recovery" in r and r["status"] == "agreed"]
+        if ident and (any(f.get("event") == ident for f in pending)
+                      or any(ident in r["recovery"]["events"] for r in store["rules"]
+                             if "recovery" in r)):
+            return None  # the same callback delivered again
+        if failed:
+            for rule in active:
+                if same_run(rule["recovery"]["good"], entry) and kind in recovery.DEFINITIVE:
+                    retire_recovery(rule, "the replacement `%s` failed later: %s"
+                                    % (entry["cmd"], recovery.REASONS[kind]))
+            pending = [f for f in pending
+                       if not (f["session"] == session and same_run(f, entry))]
+            pending.append(dict(brief(entry), session=session, event=ident, time=int(time.time()),
+                                intents=recovery.intents(root, entry), suggested=[],
+                                **{"class": kind}))
+        else:
+            for rule in active:
+                if same_run(rule["recovery"]["bad"], entry):
+                    retire_recovery(rule, "`%s` passed again" % entry["cmd"])
+            pending = [f for f in pending if not same_run(f, entry)]
+            good = dict(entry, intents=recovery.intents(root, entry))
+            for bad in reversed([f for f in pending if f["session"] == session]):
+                found = recovery.link(root, bad, good, bad.get("suggested", ()))
+                if found:
+                    learned = add_recovery(store, bad, good, found[0], found[1], session,
+                                           [i for i in (bad.get("event"), ident) if i])
+                    pending.remove(bad)
+                    break
+        if json.dumps([store, pending]) != before:
+            if len(json.dumps(store, indent=2)) > MAX_STORE // 2:
+                raise Rejected("memory store is full")
+            save(folder, {"failures": pending[-MAX_FAILURES:]}, FAILED_NAME)
+            if json.dumps(store) != json.dumps(json.loads(before)[0]):
+                save(folder, store)
+    if learned and learned["status"] == "agreed":
+        remember_session(root, session, shown=[learned["id"]])
+        return {"additionalContext": "ProjectDNA recorded this verified command fix for later "
+                                     "sessions: " + learned["claim"]}
+    return None
+
+
+def note_corrections(root, session, prompt, cwd):
+    """When the user names a command after a failure, remember which one they meant."""
+    if not any(f["session"] == session for f in failures(root)):
+        return
+    named = [list(m) for m in recovery.mentioned(root, cwd, prompt)
+             if not looks_sensitive(m[0])]
+    if not named:
+        return
+    with contextlib.suppress(OSError, Rejected):
+        with locked(root) as folder:
+            pending = failures(root)
+            for item in pending:
+                if item["session"] == session:
+                    item["suggested"] = [n for n in named if n[0] != item["cmd"]][:4]
+            save(folder, {"failures": pending}, FAILED_NAME)
+
+
+def redirect(root, event, rules, entry):
+    """Stop the first repeat, per session, of a command that is still certain to fail."""
+    command = command_of(root, event)
+    if not command:
+        return None
+    session, ident = session_key(event.get("session_id")), event_id(event)
+    for rule in rules:
+        if rule["status"] != "agreed" or "recovery" not in rule:
+            continue
+        pair = rule["recovery"]
+        if not same_run(pair["bad"], command):
+            continue
+        certain = (pair["class"] in recovery.DEFINITIVE
+                   and recovery.definition(root, pair["bad"])[0] is False)
+        told = (entry.get("redirected") or {}).get(rule["id"])
+        if certain and (told is None or (ident and told == ident)):
+            remember_session(root, session, shown=[rule["id"]],
+                             redirected={rule["id"]: ident or "once"})
+            if (sessions(root).get(session) or {}).get("redirected", {}).get(rule["id"]):
+                return {"permissionDecision": "deny", "permissionDecisionReason":
+                        "ProjectDNA: this command already failed here. %s Reason: %s. Observed %s "
+                        "(%s/%s %s). If you still need the original, run it again."
+                        % (rule["claim"], rule["rationale"], rule["observed_at"], STORE_DIR,
+                           STORE_NAME, rule["id"])}
+        elif rule["id"] not in entry.get("shown", []):
+            remember_session(root, session, shown=[rule["id"]])
+            return {"additionalContext": "ProjectDNA: an earlier run of this command failed.\n"
+                                         + describe(rule)}
+    return None
 
 
 # ---------------------------------------------------------------- hooks
@@ -550,16 +790,21 @@ def before_tool(event):
     root = project_root(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
     if not (root / STORE_DIR / STORE_NAME).is_file():
         return None
+    session = session_key(event.get("session_id"))
+    entry = sessions(root).get(session) or {}
+    rules = current(root)
+    if event.get("tool_name") == "Bash":
+        answer = redirect(root, event, rules, entry)
+        if answer:
+            return answer
     action, found = targets.of(root, event.get("tool_name"), event.get("tool_input"),
                                event.get("cwd"))
     if not found:
         return None
-    session = session_key(event.get("session_id"))
-    entry = sessions(root).get(session) or {}
     skip = set(entry.get("shown", [])) | set(entry.get("other_work", []))
     matched = []
-    for rule in current(root):
-        if rule["status"] != "agreed" or rule["id"] in skip:
+    for rule in rules:
+        if rule["status"] != "agreed" or rule["id"] in skip or "recovery" in rule:
             continue
         actions = rule["scope"].get("actions")
         # Reading is how an edit begins, so edit rules arrive with the first read.
@@ -580,6 +825,8 @@ def before_tool(event):
 
 def hook(event):
     name = event.get("hook_event_name")
+    if name in ("PostToolUse", "PostToolUseFailure"):
+        return after_tool(event)
     if name == "PreToolUse":
         if event.get("tool_name") != TOOL:
             return before_tool(event)
@@ -604,6 +851,8 @@ def hook(event):
         return None
     prompt = event["prompt"][:MAX_INPUT]
     parts = []
+    if stored or (root / STORE_DIR / FAILED_NAME).is_file():
+        note_corrections(root, session, prompt, event.get("cwd"))
     every = current(root)
     rules, other_work = recall(root, prompt, event.get("cwd"), every)
     used = []
@@ -615,7 +864,8 @@ def hook(event):
     if stored and (used or other_work or session in sessions(root)):
         remember_session(root, session, shown=used, off=other_work)
     if CUES.search(prompt):
-        keys = sorted({r["key"] for r in every if r["status"] == "agreed"})[:20]
+        keys = sorted({r["key"] for r in every
+                       if r["status"] == "agreed" and "recovery" not in r})[:20]
         note = ("ProjectDNA: if this message settles a project decision or standing instruction, "
                 "record it with %s." % TOOL)
         if keys:
