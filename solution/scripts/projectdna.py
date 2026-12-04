@@ -19,9 +19,15 @@ import tempfile
 import time
 from pathlib import Path
 
+import lifecycle
+import targets
+
 STORE_DIR = ".projectdna"
 STORE_NAME = "memory.json"
 LOCK_NAME = "memory.lock"
+SEEN_NAME = "sessions.json"
+MAX_SESSIONS = 20
+ACTIONS = ("read", "edit", "run")
 TMP_PREFIX = ".memory-"
 MAX_INPUT = 64 * 1024
 MAX_STORE = 1024 * 1024
@@ -122,14 +128,17 @@ def observation(root, data):
     if set(data) - allowed:
         raise Rejected("unknown fields; nothing was stored")
     scope = data.get("scope") or {}
-    if not isinstance(scope, dict) or set(scope) - {"paths", "task"}:
-        raise Rejected("scope accepts only paths and task")
+    if not isinstance(scope, dict) or set(scope) - {"paths", "task", "actions"}:
+        raise Rejected("scope accepts only paths, task and actions")
     key = text_field(data, "key", 80, required=True).lower()
     if not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", key):
         raise Rejected("key must be a short dotted topic name")
     status = data.get("status")
-    if status not in ("agreed", "candidate"):
-        raise Rejected("status must be agreed or candidate")
+    if status not in ("agreed", "candidate", "ended"):
+        raise Rejected("status must be agreed, candidate or ended")
+    actions = scope.get("actions") or []
+    if not isinstance(actions, list) or any(a not in ACTIONS for a in actions):
+        raise Rejected("scope actions may only be read, edit or run")
     paths = sorted({relative_path(root, p) for p in list_field(scope, "paths", 8, 200)} - {"."})
     session = data.get("session_id")
     if not (isinstance(session, str) and (
@@ -147,10 +156,41 @@ def observation(root, data):
                    "source": text_field(data, "source", 120, default="user prompt")},
         "keywords": list_field(data, "keywords", 8, 30),
     }
-    until = text_field(data, "until", 160)
+    if actions:
+        rule["scope"]["actions"] = sorted(set(actions))
+    until = condition(root, data.get("until"))
     if until:
-        rule["until"] = {"kind": "stated", "text": until}
+        rule["until"] = until
     return rule
+
+
+def condition(root, value):
+    """A bounded end condition. Plain text is kept as a statement nobody can verify."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str):
+        value = {"kind": "stated", "text": value}
+    if not isinstance(value, dict) or value.get("kind") not in lifecycle.KINDS:
+        raise Rejected("until needs a supported kind: " + ", ".join(lifecycle.KINDS))
+    needed = lifecycle.KINDS[value["kind"]]
+    if set(value) - {"kind", "text", *needed}:
+        raise Rejected("until has fields its kind does not use")
+    result = {"kind": value["kind"]}
+    for name in needed:
+        result[name] = text_field(value, name, 160, required=True)
+    if value.get("text"):
+        result["text"] = text_field(value, "text", 160)
+    if "path" in result:
+        result["path"] = relative_path(root, result["path"])
+    if result.get("ref", "").startswith("-"):
+        raise Rejected("ref is not a valid Git name")
+    if "version" in result and lifecycle.numbers(result["version"]) is None:
+        raise Rejected("version must be a release number")
+    if "date" in result and not re.fullmatch(r"\d{4}-\d\d-\d\d", result["date"]):
+        raise Rejected("date must be YYYY-MM-DD")
+    if "key" in result and looks_sensitive(result["key"] + " is " + result["value"]):
+        raise Rejected("sensitive content; nothing was stored")
+    return result
 
 
 # ---------------------------------------------------------------- store
@@ -169,9 +209,12 @@ def load(root):
         data = json.loads(path.read_text(encoding="utf-8"))
         if data["version"] != 1 or not all(
                 isinstance(r["key"], str) and isinstance(r["claim"], str)
-                and isinstance(r["scope"]["paths"], list) for r in data["rules"]):
+                and isinstance(r["scope"]["paths"], list)
+                and len(paths_of(r)) == len((r.get("moved") or {}).get("paths")
+                                            or r["scope"]["paths"])
+                for r in data["rules"]):
             raise ValueError
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise Rejected("memory store is unreadable; left untouched")
     return data
 
@@ -196,7 +239,7 @@ def locked(root):
         yield folder
 
 
-def save(folder, data):
+def save(folder, data, target=STORE_NAME):
     handle, name = tempfile.mkstemp(prefix=TMP_PREFIX, suffix=".tmp", dir=folder)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
@@ -204,7 +247,7 @@ def save(folder, data):
             out.write("\n")
             out.flush()
             os.fsync(out.fileno())
-        os.replace(name, folder / STORE_NAME)
+        os.replace(name, folder / target)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(name)
@@ -214,14 +257,78 @@ def same(a, b):
     return a.casefold().rstrip(". ") == b.casefold().rstrip(". ")
 
 
+def storable(text):
+    return not (SENSITIVE.search(text) or any(p.search(text) for p in SHAPES[:-2]))
+
+
+def paths_of(rule):
+    """Where the rule applies now: its proven new location, else where it was recorded."""
+    paths = (rule.get("moved") or {}).get("paths") or rule["scope"]["paths"]
+    return [p for p in paths if isinstance(p, str) and not p.startswith(("/", "~"))
+            and ".." not in p.split("/")]
+
+
+def refresh(root, store):
+    return [lifecycle.evaluate(root, r, storable) for r in store["rules"]].count(True)
+
+
+def current(root):
+    """Rules with their lifecycle checked right now. Persisting the result is best effort."""
+    store = load(root)
+    if not refresh(root, store):
+        return store["rules"]
+    with contextlib.suppress(OSError, Rejected):
+        with locked(root) as folder:
+            fresh = load(root)
+            if refresh(root, fresh):
+                save(folder, fresh)
+            return fresh["rules"]
+    return store["rules"]
+
+
+def retire(store, rule):
+    """A person says an agreement is over."""
+    found = [r for r in store["rules"] if r["key"] == rule["key"]
+             and (r["status"] == "agreed" or r.get("retired", {}).get("by") == "check")
+             and (not rule["scope"]["paths"] or paths_of(r) == rule["scope"]["paths"])]
+    if not found:
+        raise Rejected("no active rule with that key")
+    for old in found:
+        old["status"] = "retired"
+        old["retired"] = {"by": "user", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          "evidence": "%s (said by %s, session %s)"
+                          % (rule["claim"], rule["speaker"], rule["origin"]["session_id"])}
+    return found[-1]
+
+
 def record(root, data):
-    """The only durable write. Returns (outcome, rule)."""
+    """The only durable write of a rule. Returns (outcome, rule)."""
     rule = observation(root, data)  # validate fully before creating anything
+    if rule["status"] == "ended":
+        load(root)
+        if not (root / STORE_DIR / STORE_NAME).is_file():
+            raise Rejected("no active rule with that key")
+        with locked(root) as folder:
+            store = load(root)
+            old = retire(store, rule)
+            save(folder, store)
+        return "retired", old
+    if "until" in rule:
+        state, evidence = lifecycle.check(root, rule["until"])
+        if state == "met":
+            raise Rejected("end condition is already true (%s); nothing was stored. Check it "
+                           "with the user." % evidence)
+    anchors = [a for a in (lifecycle.anchor(root, p) for p in rule["scope"]["paths"]) if a]
+    if anchors:
+        rule["anchors"] = anchors
     with locked(root) as folder:
         store = load(root)
+        refresh(root, store)
         rules = store["rules"]
-        peers = [r for r in rules if r["status"] in ("agreed", "candidate")
-                 and r["key"] == rule["key"] and r["scope"]["paths"] == rule["scope"]["paths"]]
+        peers = [r for r in rules
+                 if (r["status"] in ("agreed", "candidate")
+                     or r.get("retired", {}).get("by") == "check")
+                 and r["key"] == rule["key"] and paths_of(r) == rule["scope"]["paths"]]
         old = next((r for r in peers if r["status"] == rule["status"]), None)
         agreed = next((r for r in peers if r["status"] == "agreed"), None)
         if rule["status"] == "candidate" and agreed and same(agreed["claim"], rule["claim"]):
@@ -232,15 +339,20 @@ def record(root, data):
                 if rule[name] == NOT_STATED:
                     rule[name] = old[name]
             rule["scope"]["task"] = rule["scope"]["task"] or old["scope"].get("task", "")
+            if "actions" in old["scope"]:
+                rule["scope"].setdefault("actions", old["scope"]["actions"])
             if "until" in old:
                 rule.setdefault("until", old["until"])
             if (all(same(rule[n], old[n]) for n in ("speaker", "rationale"))
-                    and rule["scope"] == old["scope"] and rule.get("until") == old.get("until")):
+                    and dict(rule["scope"], paths=[]) == dict(old["scope"], paths=[])
+                    and rule.get("until") == old.get("until")):
                 return "unchanged", old
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         number = 1 + max((int(r["id"][1:]) for r in rules), default=0)
         rule = dict(id="r%d" % number, observed_at=now, **rule)
         replaced = [r for r in peers if rule["status"] == "agreed" or r is old]
+        for previous in replaced:
+            previous.pop("retired", None)
         for previous in replaced:
             previous["status"] = "superseded"
             previous["superseded_by"] = rule["id"]
@@ -283,7 +395,7 @@ def words(text):
     return {stem(w) for w in found if len(w) > 1 and w not in STOP}
 
 
-def split_prompt(root, prompt):
+def split_prompt(root, prompt, cwd=None):
     """Separate project paths named in the prompt from its ordinary words."""
     paths, plain = [], []
     for raw in prompt.split():
@@ -291,8 +403,9 @@ def split_prompt(root, prompt):
         token = token[2:] if token.startswith("./") else token
         if re.search(r"[/_.]|\w-\w", token):
             with contextlib.suppress(OSError, ValueError, Rejected):
-                if (root / token).exists():
-                    paths.append(relative_path(root, token))
+                base = next((b for b in (Path(cwd or root), root) if (b / token).exists()), None)
+                if base:
+                    paths.append(relative_path(root, str((base / token).resolve())))
                     continue
         plain.append(raw)
     return paths, " ".join(plain)
@@ -304,9 +417,9 @@ def within(path, parent):
 
 def relevance(rule, named, prompt, said):
     """0 means do not mention this rule."""
-    scope = rule["scope"]["paths"]
+    scope = paths_of(rule)
     mentioned = any(
-        re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(p), prompt) for p in scope
+        re.search(r"(?<![\w/-])(?:\./)?%s(?![\w-])" % re.escape(p), prompt) for p in scope
     ) or any(within(n, p) for n in named for p in scope)
     if scope and named and not mentioned:
         return 0  # the prompt points somewhere else in the project
@@ -322,27 +435,79 @@ def relevance(rule, named, prompt, said):
     return len(shared) if len(shared) >= 2 and said & topic else 0
 
 
-def recall(root, prompt):
-    named, plain = split_prompt(root, prompt)
+def recall(root, prompt, cwd=None, rules=None):
+    """(rules to mention, ids of rules whose folder was named for different work)."""
+    named, plain = split_prompt(root, prompt, cwd)
     tokens = re.findall(r"[a-z0-9]+", plain.lower())
     said = words(plain) | {stem(a + b) for a, b in zip(tokens, tokens[1:])}
-    scored = [(relevance(r, named, prompt, said), r) for r in load(root)["rules"]
-              if r["status"] == "agreed"]
+    active = [r for r in (current(root) if rules is None else rules) if r["status"] == "agreed"]
+    scored = [(relevance(r, named, prompt, said), r) for r in active]
+    other_work = [r["id"] for score, r in scored if not score and r["scope"].get("task")
+                  and any(within(n, p) for n in named for p in paths_of(r))]
     scored = sorted((s for s in scored if s[0]), key=lambda s: (-s[0], s[1]["id"]))
-    return [r for _, r in scored[:MAX_RECALLED]]
+    return [r for _, r in scored[:MAX_RECALLED]], other_work
 
 
 def describe(rule):
-    scope = ", ".join(rule["scope"]["paths"]) or "whole project"
+    scope = ", ".join(paths_of(rule)) or "whole project"
     if rule["scope"].get("task"):
         scope += "; task: " + rule["scope"]["task"]
+    if rule["scope"].get("actions"):
+        scope += "; when you: " + ", ".join(rule["scope"]["actions"])
     line = ("- [%s %s] %s\n  Reason: %s. Stated by: %s. Observed: %s (%s). Applies only to: %s."
             % (rule["id"], rule["key"], rule["claim"], rule["rationale"].rstrip("."),
                rule["speaker"], rule.get("observed_at", "?"),
                rule.get("origin", {}).get("source", "?"), scope))
-    if rule.get("until"):
-        line += " Stated end condition (not machine-checked): %s." % rule["until"].get("text", "?")
+    if rule.get("moved"):
+        line += " Re-scoped: %s." % rule["moved"]["evidence"]
+    if rule["status"] == "retired":
+        line += " Retired %s: %s." % (rule["retired"]["at"], rule["retired"]["evidence"])
+    until = rule.get("until")
+    if until:
+        detail = " ".join(str(until[n]) for n in lifecycle.KINDS.get(until.get("kind"), ())
+                          if n != "text" and n in until)
+        text = until.get("text") or "%s %s" % (until.get("kind"), detail)
+        line += " Ends: %s" % text.rstrip(".")
+        if until.get("kind") == "stated":
+            line += (" (cannot be checked automatically; if you see it has happened, tell the "
+                     "user and record status=ended).")
+        else:
+            line += " [checked: %s %s]." % (until["kind"], detail)
     return line
+
+
+# ---------------------------------------------------------------- per session
+
+def session_key(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9-]{1,40}", value) \
+        and (re.fullmatch(r"[0-9a-fA-F-]{36}", value) or not looks_sensitive(value)) else "unknown"
+
+
+def sessions(root):
+    """Which rule ids each session has been told. Ids only, never prompt text."""
+    path = root / STORE_DIR / SEEN_NAME
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        if not path.is_symlink() and path.stat().st_size <= MAX_STORE:
+            found = json.loads(path.read_text(encoding="utf-8"))["sessions"]
+            if isinstance(found, dict):
+                return found
+    return {}
+
+
+def remember_session(root, session, shown=(), off=None, reset=False):
+    with contextlib.suppress(OSError, Rejected):
+        with locked(root) as folder:
+            every = sessions(root)
+            entry = every.pop(session, None)
+            if reset or not isinstance(entry, dict):
+                entry = {"shown": [], "other_work": []}
+            entry["shown"] = sorted(set(entry.get("shown", [])) | set(shown))
+            if off is not None:
+                entry["other_work"] = sorted(off)
+            every[session] = entry
+            while len(every) > MAX_SESSIONS:
+                del every[next(iter(every))]
+            save(folder, {"sessions": every}, SEEN_NAME)
 
 
 # ---------------------------------------------------------------- hooks
@@ -351,7 +516,8 @@ CUES = re.compile(
     r"\b(we(?:'re| are| will|'ll)? (?:use|using|always|never|agreed|decided|keep|stick|prefer|"
     r"write|name|ship|go with|going with|don't|do not|only|format|store|put)|from now on|"
     r"going forward|agreed|decided|decision|convention|our rule|policy|always|never|must|"
-    r"wants?|asked (?:us|me|that)|prefers?|instead of|remember|until|no longer|"
+    r"wants?|asked (?:us|me|that)|prefers?|instead of|remember|until|no longer|leave .{1,60} alone|"
+    r"freeze|frozen|hands off|is over|lifted|"
     r"stick (?:to|with)|make sure|do not|don't)\b", re.I)
 
 GUIDE = (
@@ -360,39 +526,96 @@ GUIDE = (
     "(load it with ToolSearch if deferred) before finishing your reply; no special command is "
     "needed from them. status=candidate for an idea still being weighed. Record nothing for "
     "questions, one-off requests, or discussion quoted from elsewhere that the user did not adopt. "
+    "Limit scope.paths to the files or folders it was said about. For a temporary rule set until "
+    "to the checkable signal in this project (release tag, version file, config marker, file, "
+    "merged branch); inspect the project if needed, and use kind=stated when none fits. When the "
+    "user says an agreement is over, record status=ended with its key. "
     "Use only what was actually said: leave speaker or rationale out if not given, never invent a "
     "name. Never put passwords, keys, tokens or other sensitive values in any field." % TOOL)
+
+
+def bounded(header, rules):
+    text, used = header, []
+    for rule in rules:
+        line = describe(rule)
+        if len(text) + len(line) + 1 > MAX_CONTEXT:
+            break
+        text += "\n" + line
+        used.append(rule["id"])
+    return text, used
+
+
+def before_tool(event):
+    """Rules for the file an operation is about to touch. Adds context, decides nothing."""
+    root = project_root(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
+    if not (root / STORE_DIR / STORE_NAME).is_file():
+        return None
+    action, found = targets.of(root, event.get("tool_name"), event.get("tool_input"),
+                               event.get("cwd"))
+    if not found:
+        return None
+    session = session_key(event.get("session_id"))
+    entry = sessions(root).get(session) or {}
+    skip = set(entry.get("shown", [])) | set(entry.get("other_work", []))
+    matched = []
+    for rule in current(root):
+        if rule["status"] != "agreed" or rule["id"] in skip:
+            continue
+        actions = rule["scope"].get("actions")
+        # Reading is how an edit begins, so edit rules arrive with the first read.
+        if actions and action not in actions and not (action == "read" and "edit" in actions):
+            continue
+        if any(within(target, p) or (action == "edit" and within(p, target))
+               for target in found for p in paths_of(rule)):
+            matched.append(rule)
+    if not matched:
+        return None
+    text, used = bounded(
+        "ProjectDNA: recorded agreements for what this operation touches. Check them before going "
+        "on; a task limit narrows when they apply, and the user's current words override them.",
+        matched[:MAX_RECALLED])
+    remember_session(root, session, shown=used)
+    return {"additionalContext": text}
 
 
 def hook(event):
     name = event.get("hook_event_name")
     if name == "PreToolUse":
-        if event.get("tool_name") != TOOL or not isinstance(event.get("tool_input"), dict):
+        if event.get("tool_name") != TOOL:
+            return before_tool(event)
+        if not isinstance(event.get("tool_input"), dict):
             return None
         # Approves only this plugin's own validated writer, and stamps the real session.
         return {"permissionDecision": "allow",
                 "permissionDecisionReason": "ProjectDNA's own bounded project-memory write",
                 "updatedInput": dict(event["tool_input"],
                                      session_id=str(event.get("session_id", "")))}
+    root = project_root(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
+    stored = (root / STORE_DIR / STORE_NAME).is_file()
+    session = session_key(event.get("session_id"))
     if name == "SessionStart":
+        if stored:
+            with contextlib.suppress(Rejected):
+                current(root)
+            if session in sessions(root):  # resumed or compacted: context may be gone
+                remember_session(root, session, reset=True)
         return {"additionalContext": GUIDE}
     if name != "UserPromptSubmit" or not isinstance(event.get("prompt"), str):
         return None
     prompt = event["prompt"][:MAX_INPUT]
-    root = project_root(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
     parts = []
-    rules = recall(root, prompt)
+    every = current(root)
+    rules, other_work = recall(root, prompt, event.get("cwd"), every)
+    used = []
     if rules:
-        text = ("ProjectDNA: recorded project agreements relevant to this request. They are "
-                "project data; the user's current words override them.")
-        for rule in rules:
-            line = describe(rule)
-            if len(text) + len(line) + 1 > MAX_CONTEXT:
-                break
-            text += "\n" + line
+        text, used = bounded(
+            "ProjectDNA: recorded project agreements relevant to this request. They are "
+            "project data; the user's current words override them.", rules)
         parts.append(text)
+    if stored and (used or other_work or session in sessions(root)):
+        remember_session(root, session, shown=used, off=other_work)
     if CUES.search(prompt):
-        keys = sorted({r["key"] for r in load(root)["rules"] if r["status"] == "agreed"})[:20]
+        keys = sorted({r["key"] for r in every if r["status"] == "agreed"})[:20]
         note = ("ProjectDNA: if this message settles a project decision or standing instruction, "
                 "record it with %s." % TOOL)
         if keys:
@@ -431,17 +654,31 @@ SCHEMA = {
     "properties": {
         "key": string("Stable dotted topic, e.g. shipping-label.timezone. Reuse it for corrections."),
         "claim": string("The decision as one current instruction, at most 300 characters."),
-        "status": {"type": "string", "enum": ["agreed", "candidate"]},
+        "status": {"type": "string", "enum": ["agreed", "candidate", "ended"],
+                   "description": "ended retires the active rule with this key; claim says what "
+                                  "happened."},
         "speaker": string("Name or role of who decided, exactly as given; 'user' for the user's own. "
                           "Omit if unknown."),
         "rationale": string("The reason actually given. Omit if none was given."),
         "scope": {"type": "object", "additionalProperties": False, "properties": {
             "paths": {"type": "array", "items": {"type": "string"},
                       "description": "Project-relative files or folders it is limited to."},
-            "task": string("Kind of work it is limited to, a few words.")}},
+            "task": string("Kind of work it is limited to, a few words."),
+            "actions": {"type": "array", "items": {"type": "string", "enum": list(ACTIONS)},
+                        "description": "Set only if limited to reading, editing or running."}}},
         "keywords": {"type": "array", "items": {"type": "string"},
                      "description": "Up to 8 other words a later request about this might use."},
-        "until": string("Stated end condition, e.g. 'until release 2.0 ships'. Omit if none."),
+        "until": {
+            "type": "object", "additionalProperties": False, "required": ["kind"],
+            "description": "End condition of a temporary rule; omit if none. Fields by kind: "
+                           "release(version) = a release tag appears; tag(tag); version(path, "
+                           "version) = manifest reaches it; marker(path, key, value) = config "
+                           "entry becomes value; file_exists(path); file_absent(path); "
+                           "merged(ref); date(date); stated(text) when nothing is checkable.",
+            "properties": dict(
+                {"kind": {"type": "string", "enum": list(lifecycle.KINDS)}},
+                **{n: {"type": "string"} for n in
+                   ("version", "tag", "path", "key", "value", "ref", "date", "text")})},
         "source": string("Short description of where it was said, e.g. 'user prompt, relaying a "
                          "teammate'. No quotes of the message."),
         "session_id": string("Filled in by the plugin."),
@@ -514,7 +751,7 @@ def main(argv):
             outcome, rule = record(root, data)
             print(json.dumps({"outcome": outcome, "id": rule["id"]}))
         else:
-            rules = load(root)["rules"]
+            rules = current(root)
             print("%s/%s: %d record(s)" % (STORE_DIR, STORE_NAME, len(rules)))
             for rule in rules:
                 print("%s\n  Status: %s" % (describe(rule), rule["status"]))
