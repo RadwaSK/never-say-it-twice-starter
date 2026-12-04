@@ -4,10 +4,11 @@
     projectdna.py record   one typed observation as JSON on stdin
     projectdna.py hook     one Claude Code hook event as JSON on stdin
     projectdna.py mcp      stdio MCP server exposing the `remember` tool
-    projectdna.py inspect  print the retained rules
+    projectdna.py inspect  print retained rules, written prohibitions and enforcement
 
-Standard library only. No network or model calls. Every durable write goes through
-`record()`, which validates the whole observation before anything touches disk.
+Standard library only. No network or model calls. Every new fact goes through `record()`,
+which validates the whole observation before anything touches disk. Instruction files only
+ever receive the text of such a record.
 """
 import contextlib
 import fcntl
@@ -19,6 +20,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import enforce
+import instructions
 import lifecycle
 import recovery
 import targets
@@ -28,6 +31,8 @@ STORE_NAME = "memory.json"
 LOCK_NAME = "memory.lock"
 SEEN_NAME = "sessions.json"
 FAILED_NAME = "failures.json"
+ENFORCED_NAME = "enforcement.json"
+MAX_ENFORCED = 100
 MAX_FAILURES = 12
 FAILURE_TTL = 3600
 MAX_SESSIONS = 20
@@ -39,7 +44,10 @@ MAX_RULES = 300
 MAX_CONTEXT = 2000
 MAX_RECALLED = 3
 NOT_STATED = "not stated"
-TOOL = "mcp__plugin_never-say-it-twice_memory__remember"
+PREFIX = "mcp__plugin_never-say-it-twice_memory__"
+TOOL = PREFIX + "remember"
+EDIT_TOOL = PREFIX + "instruction"
+EXPLAIN_TOOL = PREFIX + "explain"
 
 
 class Rejected(Exception):
@@ -128,7 +136,7 @@ def observation(root, data):
     if not isinstance(data, dict):
         raise Rejected("observation must be an object")
     allowed = {"session_id", "key", "claim", "status", "speaker", "rationale", "scope",
-               "source", "keywords", "until"}
+               "source", "keywords", "until", "forbid"}
     if set(data) - allowed:
         raise Rejected("unknown fields; nothing was stored")
     scope = data.get("scope") or {}
@@ -162,10 +170,29 @@ def observation(root, data):
     }
     if actions:
         rule["scope"]["actions"] = sorted(set(actions))
+    forbid = prohibition(root, data.get("forbid"))
+    if forbid:
+        rule["forbid"] = forbid
     until = condition(root, data.get("until"))
     if until:
         rule["until"] = until
     return rule
+
+
+def prohibition(root, value):
+    """The action a rule forbids: running commands or changing project paths."""
+    if not value:
+        return None
+    if not isinstance(value, dict) or set(value) != {"action", "targets"} \
+            or value["action"] not in enforce.ACTIONS:
+        raise Rejected("forbid needs action run or edit, and targets")
+    found = list_field(value, "targets", 8, 160)
+    if value["action"] == "edit":
+        found = [relative_path(root, p) for p in found]
+    found = sorted(set(found) - {".", ""})
+    if not found:
+        raise Rejected("forbid needs at least one target inside the project")
+    return {"action": value["action"], "targets": found}
 
 
 def condition(root, value):
@@ -329,6 +356,7 @@ def record(root, data):
             store = load(root)
             old = retire(store, rule)
             save(folder, store)
+            instructions.sync(root, store["rules"])
         return "retired", old
     if "until" in rule:
         state, evidence = lifecycle.check(root, rule["until"])
@@ -358,11 +386,13 @@ def record(root, data):
             rule["scope"]["task"] = rule["scope"]["task"] or old["scope"].get("task", "")
             if "actions" in old["scope"]:
                 rule["scope"].setdefault("actions", old["scope"]["actions"])
-            if "until" in old:
-                rule.setdefault("until", old["until"])
+            for name in ("until", "forbid"):
+                if name in old:
+                    rule.setdefault(name, old[name])
             if (all(same(rule[n], old[n]) for n in ("speaker", "rationale"))
                     and dict(rule["scope"], paths=[]) == dict(old["scope"], paths=[])
-                    and rule.get("until") == old.get("until")):
+                    and rule.get("until") == old.get("until")
+                    and rule.get("forbid") == old.get("forbid")):
                 return "unchanged", old
         now = now_utc()
         number = 1 + max((int(r["id"][1:]) for r in rules), default=0)
@@ -384,6 +414,7 @@ def record(root, data):
         if len(json.dumps(store, indent=2)) > MAX_STORE // 2:
             raise Rejected("memory store is full")
         save(folder, store)
+        instructions.sync(root, rules)
     return "updated" if replaced else "stored", rule
 
 
@@ -750,6 +781,172 @@ def redirect(root, event, rules, entry):
     return None
 
 
+# ---------------------------------------------------------------- written instructions
+
+def related_lines(root, rule):
+    """Written lines about the same subject, for the host to judge. Nothing is stored."""
+    topic = words(" ".join([rule["key"], rule["claim"], *rule.get("keywords", [])]))
+    scored = []
+    for name in instructions.files(root):
+        data = instructions.read(root, name)
+        if not data:
+            continue
+        lines = instructions.split(data)
+        for index in instructions.editable(lines):
+            text = lines[index].strip()
+            shared = len(topic & words(instructions.MARKER.sub("", text)))
+            if shared >= 2 and len(text) <= 300 and storable(instructions.MARKER.sub("", text)):
+                scored.append((-shared, name, index + 1, text))
+    return ["%s:%d: %s" % item[1:] for item in sorted(scored)[:6]]
+
+
+def edit_instruction(root, data):
+    """Preview or apply one current line for a recorded topic. Returns a short report."""
+    if not isinstance(data, dict) or set(data) - {"key", "file", "replaces", "paths", "apply",
+                                                  "version", "session_id"}:
+        raise Rejected("accepts key, file, replaces, paths, apply and version")
+    key = data.get("key")
+    if not (isinstance(key, str) and re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", key.lower())):
+        raise Rejected("key must name a recorded topic")
+    key = key.lower()
+    replaces = data.get("replaces") or []
+    if not (isinstance(replaces, list) and len(replaces) <= 8
+            and all(isinstance(r, str) and r.strip() and len(r) <= 600 for r in replaces)):
+        raise Rejected("replaces must list whole lines as written")
+    known = [r for r in current(root) if r["key"] == key]
+    if data.get("paths") is not None:
+        wanted = sorted({relative_path(root, p) for p in list_field(data, "paths", 8, 200)} - {"."})
+        known = [r for r in known if r["scope"]["paths"] == wanted]
+    if not known:
+        raise Rejected("no recorded rule with that key; record it first")
+    active = [r for r in known if r["status"] == "agreed"]
+    if len(active) > 1:
+        raise Rejected("that key has rules in several scopes; pass paths")
+    rule = active[0] if active else None
+    if rule and "recovery" in rule:
+        raise Rejected("command fixes are recalled from memory, not written")
+    name = data.get("file")
+    if name is None:
+        holders = []
+        for candidate in instructions.files(root):
+            content = instructions.read(root, candidate) or b""
+            lines = instructions.split(content)
+            stripped = {lines[i].strip() for i in instructions.editable(lines)}
+            if any(r.strip() in stripped for r in replaces) or any(
+                    m.group(1) == key and m.group(2) in {r["id"] for r in known}
+                    for i in instructions.editable(lines)
+                    for m in instructions.MARKER.finditer(lines[i])):
+                holders.append(candidate)
+        if len(holders) > 1:
+            raise Rejected("several files hold such lines (%s); pass file" % ", ".join(holders))
+        name = holders[0] if holders else instructions.home_file(root, rule or known[-1])
+    else:
+        name = relative_path(root, str(name))
+        if name not in instructions.files(root) and Path(name).name != "CLAUDE.md":
+            raise Rejected("file must be an instruction file of this project")
+    # A temporary rule stays out of writing: a copy would outlive its condition.
+    line = instructions.render(root, name, rule) if rule and "until" not in rule else None
+    try:
+        old, new, diff = instructions.plan(root, name, replaces, line, key)
+        if old == new:
+            return "%s already current; no bytes changed." % name
+        if data.get("apply") is not True:
+            return ("Preview for %s (version %s), nothing written yet:\n%s\nTo apply, call again "
+                    "with apply=true and this version, or make exactly this change with Edit."
+                    % (name, instructions.version(old), "\n".join(diff)))
+        if data.get("version") not in (None, instructions.version(old)):
+            raise Rejected("%s changed since the preview; preview it again" % name)
+        with locked(root):
+            instructions.write(root, name, old, new)
+    except instructions.EditError as error:
+        raise Rejected(str(error))
+    return "Updated %s:\n%s" % (name, "\n".join(diff))
+
+
+# ---------------------------------------------------------------- enforcement
+
+def enforced(root):
+    """Violation counts per binding: ids and tool call ids only."""
+    path = root / STORE_DIR / ENFORCED_NAME
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        if not path.is_symlink() and path.stat().st_size <= MAX_STORE:
+            found = json.loads(path.read_text(encoding="utf-8"))["bindings"]
+            if isinstance(found, dict):
+                return found
+    return {}
+
+
+def count_violation(root, item, ident, session):
+    """Number of distinct attempts at this binding, counting this one."""
+    with locked(root) as folder:
+        every = enforced(root)
+        entry = every.pop(item["id"], None) or {"events": [], "count": 0}
+        event = ident or "session:" + session
+        if event not in entry["events"]:
+            entry["events"] = (entry["events"] + [event])[-20:]
+            entry["count"] += 1
+            entry["last"] = now_utc()
+        entry.update(source=item["source"], action=item["action"])
+        every[item["id"]] = entry
+        while len(every) > MAX_ENFORCED:
+            del every[next(iter(every))]
+        save(folder, {"bindings": every}, ENFORCED_NAME)
+    return entry["count"]
+
+
+def guard(root, event, rules):
+    """Warn on the first distinct attempt against a written prohibition, deny after that."""
+    found = enforce.bindings(root, rules, storable)
+    hits = enforce.matches(root, found, event.get("tool_name"), event.get("tool_input"),
+                           event.get("cwd"))
+    if not hits:
+        return None
+    ident, session = event_id(event), session_key(event.get("session_id"))
+    warnings = []
+    for item in hits[:MAX_RECALLED]:
+        count = count_violation(root, item, ident, session)
+        where = item["source"] if ":" in item["source"] else "%s/%s %s" % (
+            STORE_DIR, STORE_NAME, item["source"])
+        quoted = 'Written in %s: "%s"' % (where, item["text"])
+        if item["state"] == "live" and count >= enforce.DENY_AT:
+            return {"permissionDecision": "deny", "permissionDecisionReason":
+                    "ProjectDNA blocked %s (attempt %d against this rule). %s Do what that text "
+                    "allows instead, or leave this out and tell the user. If the rule is outdated, "
+                    "the user can change it there; the block ends with it."
+                    % (enforce.describe_target(item), count, quoted)}
+        later = ("Its condition cannot be checked, so this is a warning only."
+                 if item["state"] != "live" else "The next attempt will be denied.")
+        warnings.append("ProjectDNA warning: %s goes against a current instruction. %s %s"
+                        % (enforce.describe_target(item), quoted, later))
+    return {"additionalContext": "\n".join(warnings)}
+
+
+def explain(root):
+    """Everything retained, why, from where, and what is enforced now."""
+    rules = current(root)
+    counts = enforced(root)
+    out = ["%s/%s: %d record(s)" % (STORE_DIR, STORE_NAME, len(rules))]
+    for title, wanted in (("Active", ("agreed",)), ("Not settled", ("candidate",)),
+                          ("History, not in effect", ("retired", "superseded"))):
+        chosen = [r for r in rules if r["status"] in wanted]
+        if chosen:
+            out.append("\n%s:" % title)
+        for rule in chosen:
+            out.append("%s\n  Status: %s%s" % (
+                describe(rule), rule["status"],
+                " by " + rule["superseded_by"] if rule["status"] == "superseded" else ""))
+    found = enforce.bindings(root, rules, storable)
+    out.append("\nEnforced prohibitions: %d" % len(found))
+    for item in found:
+        count = counts.get(item["id"], {}).get("count", 0)
+        level = ("warn only (condition not checkable)" if item["state"] != "live"
+                 else "deny" if count >= enforce.DENY_AT - 1 else "warn first")
+        out.append('- %s\n  Source: %s: "%s"\n  Attempts: %d. Next attempt: %s.' % (
+            enforce.describe_target(item), item["source"], item["text"], count,
+            "deny" if level == "deny" else "warn" if level == "warn first" else level))
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- hooks
 
 CUES = re.compile(
@@ -757,7 +954,7 @@ CUES = re.compile(
     r"write|name|ship|go with|going with|don't|do not|only|format|store|put)|from now on|"
     r"going forward|agreed|decided|decision|convention|our rule|policy|always|never|must|"
     r"wants?|asked (?:us|me|that)|prefers?|instead of|remember|until|no longer|leave .{1,60} alone|"
-    r"freeze|frozen|hands off|is over|lifted|"
+    r"freeze|frozen|hands off|is over|lifted|actually|correction|not anymore|any more|outdated|"
     r"stick (?:to|with)|make sure|do not|don't)\b", re.I)
 
 GUIDE = (
@@ -770,8 +967,13 @@ GUIDE = (
     "to the checkable signal in this project (release tag, version file, config marker, file, "
     "merged branch); inspect the project if needed, and use kind=stated when none fits. When the "
     "user says an agreement is over, record status=ended with its key. "
+    "For a prohibition on running a command or changing files also set forbid. If the user "
+    "only restates a recorded rule, record nothing, or repeat its claim word for word. When a "
+    "decision replaces or duplicates a line in CLAUDE.md or another instruction file, preview "
+    "the fix with %s and then apply it. "
     "Use only what was actually said: leave speaker or rationale out if not given, never invent a "
-    "name. Never put passwords, keys, tokens or other sensitive values in any field." % TOOL)
+    "name. Never put passwords, keys, tokens or other sensitive values in any field."
+    % (TOOL, EDIT_TOOL))
 
 
 def bounded(header, rules):
@@ -788,11 +990,26 @@ def bounded(header, rules):
 def before_tool(event):
     """Rules for the file an operation is about to touch. Adds context, decides nothing."""
     root = project_root(os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd"))
-    if not (root / STORE_DIR / STORE_NAME).is_file():
-        return None
+    stored = (root / STORE_DIR / STORE_NAME).is_file()
+    rules, broken = [], False
+    if stored:
+        try:
+            rules = current(root)
+        except Rejected:
+            broken = True  # written instructions still apply
+    verdict = guard(root, event, rules)
+    if verdict and "permissionDecision" in verdict:
+        return verdict
+    other = recall_for_tool(root, event, rules) if stored and not broken else None
+    if verdict and other and "additionalContext" in other:
+        other["additionalContext"] = verdict["additionalContext"] + "\n" + other["additionalContext"]
+        return other
+    return other if other and not verdict else verdict
+
+
+def recall_for_tool(root, event, rules):
     session = session_key(event.get("session_id"))
     entry = sessions(root).get(session) or {}
-    rules = current(root)
     if event.get("tool_name") == "Bash":
         answer = redirect(root, event, rules, entry)
         if answer:
@@ -828,9 +1045,16 @@ def hook(event):
     if name in ("PostToolUse", "PostToolUseFailure"):
         return after_tool(event)
     if name == "PreToolUse":
-        if event.get("tool_name") != TOOL:
+        tool, given = event.get("tool_name"), event.get("tool_input")
+        if tool == EXPLAIN_TOOL or (tool == EDIT_TOOL and isinstance(given, dict)
+                                    and given.get("apply") is not True):
+            return {"permissionDecision": "allow",
+                    "permissionDecisionReason": "ProjectDNA read-only view"}
+        if tool == EDIT_TOOL:
+            return None  # writing an instruction file keeps the host's normal approval
+        if tool != TOOL:
             return before_tool(event)
-        if not isinstance(event.get("tool_input"), dict):
+        if not isinstance(given, dict):
             return None
         # Approves only this plugin's own validated writer, and stamps the real session.
         return {"permissionDecision": "allow",
@@ -842,8 +1066,10 @@ def hook(event):
     session = session_key(event.get("session_id"))
     if name == "SessionStart":
         if stored:
-            with contextlib.suppress(Rejected):
-                current(root)
+            with contextlib.suppress(Rejected, OSError):
+                rules = current(root)
+                with locked(root):
+                    instructions.sync(root, rules)
             if session in sessions(root):  # resumed or compacted: context may be gone
                 remember_session(root, session, reset=True)
         return {"additionalContext": GUIDE}
@@ -931,16 +1157,65 @@ SCHEMA = {
                    ("version", "tag", "path", "key", "value", "ref", "date", "text")})},
         "source": string("Short description of where it was said, e.g. 'user prompt, relaying a "
                          "teammate'. No quotes of the message."),
+        "forbid": {"type": "object", "additionalProperties": False,
+                   "required": ["action", "targets"],
+                   "description": "Only for a prohibition. run: exact commands or script paths; "
+                                  "edit: project paths that must not change.",
+                   "properties": {"action": {"type": "string", "enum": list(enforce.ACTIONS)},
+                                  "targets": {"type": "array", "items": {"type": "string"}}}},
         "session_id": string("Filled in by the plugin."),
     },
 }
 
+EDIT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["key"],
+    "properties": {
+        "key": string("Key of the recorded rule. Its claim becomes the written line."),
+        "replaces": {"type": "array", "items": {"type": "string"},
+                     "description": "Whole lines, exactly as written, that are now wrong or "
+                                    "duplicate this rule. Only lines about the same topic AND "
+                                    "scope."},
+        "file": string("Instruction file, only if it cannot be inferred."),
+        "paths": {"type": "array", "items": {"type": "string"},
+                  "description": "Scope of the rule, only if the key has several."},
+        "apply": {"type": "boolean", "description": "false or omitted previews."},
+        "version": string("File version from the preview."),
+        "session_id": string("Unused."),
+    },
+}
 
-def call_tool(arguments):
+TOOLS = [
+    {"name": "remember", "inputSchema": SCHEMA,
+     "description": "Save a project decision to this checkout's local memory file."},
+    {"name": "instruction", "inputSchema": EDIT_SCHEMA,
+     "description": "Preview or apply the one current line for a recorded rule in this project's "
+                    "instruction files, replacing outdated and duplicate lines."},
+    {"name": "explain", "inputSchema": {"type": "object", "additionalProperties": False,
+                                        "properties": {}},
+     "description": "Show what project memory holds: active and retired rules, why, source, "
+                    "scope and enforcement."},
+]
+
+
+def call_tool(arguments, name="remember"):
     try:
-        outcome, rule = record(project_root(), arguments)
-        return "%s %s in %s/%s\n%s" % (outcome, rule["id"], STORE_DIR, STORE_NAME,
-                                       describe(rule)), False
+        root = project_root()
+        if name == "explain":
+            return explain(root), False
+        if name == "instruction":
+            return edit_instruction(root, arguments), False
+        outcome, rule = record(root, arguments)
+        text = "%s %s in %s/%s\n%s" % (outcome, rule["id"], STORE_DIR, STORE_NAME, describe(rule))
+        if rule["status"] in ("agreed", "retired"):
+            lines = [l for l in related_lines(root, rule)
+                     if "#%s " % rule["id"] not in l]
+            if lines:
+                text += ("\nWritten instructions on a similar subject:\n%s\nIf any is now wrong or "
+                         "duplicated for the same scope, fix it with %s (key=%s)."
+                         % ("\n".join(lines), EDIT_TOOL, rule["key"]))
+        return text, False
     except Rejected as error:
         return "Not stored: %s" % error, True
     except Exception as error:
@@ -963,11 +1238,9 @@ def serve():
                                "capabilities": {"tools": {}},
                                "serverInfo": {"name": "projectdna", "version": "0.1.0"}}
         elif method == "tools/list":
-            reply["result"] = {"tools": [{
-                "name": "remember", "inputSchema": SCHEMA,
-                "description": "Save a project decision to this checkout's local memory file."}]}
-        elif method == "tools/call" and params.get("name") == "remember":
-            text, failed = call_tool(params.get("arguments"))
+            reply["result"] = {"tools": TOOLS}
+        elif method == "tools/call" and params.get("name") in [t["name"] for t in TOOLS]:
+            text, failed = call_tool(params.get("arguments"), params["name"])
             reply["result"] = {"content": [{"type": "text", "text": text}], "isError": failed}
         elif method == "ping":
             reply["result"] = {}
@@ -1001,10 +1274,7 @@ def main(argv):
             outcome, rule = record(root, data)
             print(json.dumps({"outcome": outcome, "id": rule["id"]}))
         else:
-            rules = current(root)
-            print("%s/%s: %d record(s)" % (STORE_DIR, STORE_NAME, len(rules)))
-            for rule in rules:
-                print("%s\n  Status: %s" % (describe(rule), rule["status"]))
+            print(explain(root))
     except (Rejected, OSError) as error:
         print("projectdna: %s" % (error if isinstance(error, Rejected) else type(error).__name__),
               file=sys.stderr)
