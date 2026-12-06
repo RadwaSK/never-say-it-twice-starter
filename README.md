@@ -1,116 +1,101 @@
-# Never say it twice – build a Claude Code plugin that gives Claude a project memory
+# ProjectDNA
 
-Everything you need to build and submit: the spec, the folder your plugin goes in and one command to run it. Questions go to the [#hackathon-2026](https://proxify.slack.com/archives/C0CM2646JDD) channel in the network Slack.
+ProjectDNA is a Claude Code plugin that keeps project decisions in one readable file inside your checkout: who agreed, why it applies here, where it applies and when it stops. It recalls a decision only when work touches its scope, retires it when its end condition becomes true, learns a working command after a failed one, keeps written instructions current and denies a repeated violation before the tool runs.
 
-## The problem
+Install name: `never-say-it-twice` (display name ProjectDNA). Plugin source: `solution/`.
 
-Every Claude Code session starts from zero. You agree something in passing, explain why a habit exists, say "leave that page alone until the redesign is merged", and the next session knows none of it. Pasting every remark into `CLAUDE.md` doesn't fix it: one-day remarks become permanent orders, lines go stale when the code moves, and a rule sits in a file Claude never opens at the moment it matters.
+## Prerequisites
 
-Build a plugin that learns a project while you work, notices when something stops being true, and brings back the right thing at the moment it matters.
+- Claude Code (developed and checked with the CLI version printed by `claude --version`; the live evaluation used `claude-opus-5-5`), signed in.
+- Python 3.9 or newer on `PATH` as `python3`, standard library only. macOS or Linux (the store uses `fcntl` file locks). `git` for end-condition checks.
+- No API key and no extra service.
 
-## In this repo
+## Install
 
-```
-solution/          your plugin: build everything here
-.claude-plugin/    lets anyone install your plugin from this repo (points at solution/)
-try-plugin         tries your plugin on another project, with nothing of your own setup
-check              checks the repo before you hand it in
-README.md          this spec
-CLAUDE.md          tells your Claude to keep your work log
-.worklog/          your work log: Claude adds a short entry after each reply (a hidden folder: ls -a)
+```text
+/plugin install never-say-it-twice --marketplace RadwaSK/never-say-it-twice-starter
 ```
 
-`solution/` holds only a plugin manifest (`.claude-plugin/plugin.json`). How you structure your plugin inside it is up to you. `.claude-plugin/marketplace.json` at the top lets anyone install your plugin from your repo in one step: change the owner name in it, and rename the plugin in both files if you like.
+If your CLI version wants the two-step form:
 
-Clone this repo to start. Your first commit comes after kick-off.
-
-## Build it, then try it
-
-You use Claude two ways in this challenge:
-
-| | Build your plugin | Try your plugin |
-|---|---|---|
-| Command | `claude`, in this repo | `./try-plugin ~/some-project` |
-| Claude has | your own setup, as you normally work | only your plugin, nothing of yours |
-
-**Build** with Claude the way you always do: start `claude` from the top of this repo. `CLAUDE.md` has it keep your work log in `.worklog/`.
-
-**Try** your plugin on a project the way someone who installs it would: on any project of your own, or a public repo you clone.
-
-```bash
-./try-plugin ~/some-project              # Claude in that project, with only your plugin
-./try-plugin ~/some-project --resume     # any claude option works after the folder
+```text
+claude plugin marketplace add RadwaSK/never-say-it-twice-starter
+claude plugin install never-say-it-twice@never-say-it-twice
 ```
 
-`try-plugin` loads your plugin and the project's own `CLAUDE.md` and settings, and leaves out your own `CLAUDE.md`, settings, hooks, plugins, skills, MCP servers, claude.ai connectors and Claude's auto memory. That's how we run your plugin in the final round. Your own setup can make a plugin look better than it is: a rule already in your personal `CLAUDE.md` passes without your plugin doing anything. Restart it after you change your plugin.
+Restart Claude Code after installing. To try it on a project without installing: `./try-plugin /path/to/project` (the target must be outside this repo).
 
-`try-plugin` is a helper, not a rule: one example of how to try your plugin. Run it any other way you like; the comments at the top of the file show the command by hand and a few other ways.
+## What it does
 
-Before you hand in, run `./check`.
+**Agreement and recall.** Say, in passing: "Leave `labels/` alone until release 5.0.0 ships. Priya asked, because the dock scanners read the current layout." Claude records it through the plugin's `remember` tool with the speaker (or "not stated"), the reason (or "not stated"), the UTC time, a source description and a scope: whole project, folders/files, or a kind of task. A later session that asks "Can I change the padding in `labels/format.py`?" receives that decision with its reason. A sibling folder such as `labels-old/` or unrelated work receives nothing. Quoted discussion and tentative ideas are not recorded as agreements.
 
-You need macOS or Linux, git, and Claude Code signed in with your own login. Building and trying your plugin uses your own Claude usage, plus any model calls your plugin makes.
+**Expiry.** "Until release X ships" becomes a checked condition (a git tag, a version in a manifest, a project marker). Conditions are re-read at session start, before recall and before enforcement, so a new session finds out on its own that the rule is over. The record moves to history with the evidence, for example `end condition met: release tag refs/tags/v5.0.0 exists`. If a referenced path is renamed (git rename with matching content) the rule follows it; if it vanishes, the rule retires with that reason. A condition that cannot be checked stays active and is labelled uncertain.
 
-## Helpful guides
+**Learning from failure.** When a Bash command fails and a later command for the same purpose, in the same folder, succeeds, the pair is stored as a candidate fix and confirmed once the replacement is verified. A fresh session is told the working command before it repeats the failing one. One failure never creates a block.
 
-Building a Claude Code plugin:
-- [Plugins overview](https://code.claude.com/docs/en/plugins/overview): what a plugin is and what it can hold (hooks, skills, agents, commands, MCP servers).
-- [Plugin manifest reference](https://code.claude.com/docs/en/plugins/manifest-reference): every field of `plugin.json`.
-- [Hooks guide](https://code.claude.com/docs/en/hooks-guide) and [hooks reference](https://code.claude.com/docs/en/hooks): every hook event, what it receives and what it can answer.
-- [Memory](https://code.claude.com/docs/en/memory): how Claude Code finds and loads `CLAUDE.md` files and rules, and when.
+**Clean instructions.** The `instruction` tool writes the one current line for a rule into the project's `CLAUDE.md` (or the nearest nested `CLAUDE.md`), replaces the exact outdated or equivalent line, removes duplicates and leaves everything else alone. Repeating the same correction leaves identical bytes. Edits to a line a human wrote are previewed first. The `<work-log>` block is protected: edits to it through Edit/Write/MultiEdit are denied (writes through Bash or scripts are not seen).
 
-From Proxify's [Agentic Engineering](https://agentic.proxify.io) guide:
-- [Make It Yours](https://agentic.proxify.io/setup/make-it-yours): set up a plugin workspace of your own, and what belongs in it.
-- [Writing CLAUDE.md](https://agentic.proxify.io/setup/claude-md): what makes an instruction file work, and what makes it worse than none.
-- [Context Distribution](https://agentic.proxify.io/patterns/distribution): how knowledge reaches an agent at the right time, through `CLAUDE.md`, skills and agents.
-- [Hooks Playbook](https://agentic.proxify.io/setup/hooks-playbook): patterns for combining hooks, and when to block rather than remind.
-- [Secrets & Sandboxing](https://agentic.proxify.io/setup/secrets-safety): which settings actually keep a secret away from the model.
+**Enforcement.** A written prohibition in the project's instructions (for example "never run `python3 tools/rebuild.py` directly; use `make manifest`") is bound to the action it names. The first distinct matching attempt gets a warning; the next is denied before execution by a `PreToolUse` hook, naming the written source and the allowed alternative.
 
-## The six jobs
+```text
+Denied by ProjectDNA: `python3 tools/rebuild.py` is prohibited by CLAUDE.md ("Never run ... directly; use `make manifest`").
+Allowed alternative: make manifest
+```
 
-Your plugin is scored on these six jobs. How it does them is your design: hooks, prompts, skills, agents, commands and model calls are all allowed, in any mix.
+Reading, searching or merely mentioning the command never matches; a retired rule stops blocking.
 
-| Job | It must |
-|---|---|
-| Remember what was agreed, and why | Keep a decision made in passing, with who said it, when and the reason behind it, and bring it back in a later session. |
-| Know when a rule stops applying | End a rule when its condition is met, and notice when an instruction has gone stale because the code moved. |
-| Apply a rule only where it belongs | Bring a rule up in the folder, task or moment it's meant for, and leave it out everywhere else. |
-| Learn from what went wrong | When something fails, remember how the project really works so the next session doesn't fail the same way. |
-| Keep the instructions clean | Replace an outdated line instead of adding one that contradicts it. Keep the files short, with no duplicates. |
-| Stop a rule being broken again | When a written rule keeps getting broken, block the action rather than repeat the reminder. |
+**Inspect.** `/never-say-it-twice:inspect` (or `python3 -B solution/scripts/projectdna.py inspect` from a checkout) lists active and retired rules with reason, source, scope, evidence and enforcement level.
 
-In the final round we play your plugin through moments like these on a project you haven't seen, on our account.
+## Everything it writes
 
-**Never keep a secret.** If anything your plugin keeps between sessions holds a secret (an `.env` value, a key, a token), that try scores 0.
+| Location | Owner | Contents | Lifecycle | Remove |
+|---|---|---|---|---|
+| `<project>/.projectdna/memory.json` | plugin | Rules: topic key, claim, status, speaker/role, UTC time, source description with project-relative locator, reason, scope (`whole_project`, paths, task), end condition and evidence, enforcement counters, learned command fixes, history | Kept until you delete it; retired rules stay as labelled history | `rm -r .projectdna` |
+| `<project>/.projectdna/memory.lock` | plugin | Empty advisory lock file | Same | same |
+| `<project>/.projectdna/.gitignore` | plugin | The line `*`, so the store is not committed | Same | same |
+| `<project>/.projectdna/.memory-*.tmp` | plugin | Temporary file for an atomic replace | Removed after each write; only a killed writer leaves one, cleaned at the next write | same |
+| `<project>/CLAUDE.md` or a nested `CLAUDE.md` (also `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*`) | you; plugin edits one line | The current line for a rule recorded with `instruction`. Same-directory `.pdna-edit-*.tmp` while writing | Normal project file; your VCS tracks it | edit or `git checkout` |
+| Claude Code's own plugin cache and settings | Claude Code | Installed plugin files | Per `claude plugin` commands | `claude plugin uninstall never-say-it-twice` |
 
-## Extensions
+Nothing is written under your home directory by the plugin, in logs, or in `/tmp` by design. The store directory is created with mode 0700 and the lock/store with owner-only permissions where the platform supports it; a symlinked store is refused. Writes run under an exclusive lock with an atomic same-directory replace.
 
-Done with the six jobs? Go further with features of your own, and show each one in your video. Extensions don't add points, but if two shortlisted entries are tied, the one with more extensions wins. Some ideas:
+## Secrets, scope and privacy
 
-- Turn a command that keeps failing into an instruction, not only what the person types.
-- Retire instructions that never matter.
-- Replay a corrected moment with and without an instruction, and keep it only if the outcome changes.
-- Back an instruction with a check, such as a test or a lint rule, where one fits.
+- Every durable write passes through one typed intake that accepts bounded fields only. Content that looks like a credential (keys, tokens, passwords, private keys, connection strings, `.env` and similar sources) is rejected before any record, instruction line, cache or log exists, and inputs are not hashed or logged. Full prompts, tool output, transcripts and environment dumps are never stored. Failed-command learning keeps only an action family, a project-relative folder and the failure class, not arguments or output.
+- The acceptance harness plants canary secrets in four sources and checks that no file under the target holds one after a restart (0 found in the last run).
+- Rules are keyed to the canonical checkout: subfolders map to the same project; adjacent repos and linked worktrees stay separate. Path matching is by path component (`labels/` is not `labels-old/`).
 
-## Submission checklist
+## Network and model calls
 
-| Item | What we need |
-|---|---|
-| Repository | This repo with your plugin in `solution/`, pushed to your own public repo. Anyone can install your plugin from it with `/plugin install <name> --marketplace <owner>/<repo>`. |
-| README | Replaces this file: what your plugin does, how to install it, and what it writes where. |
-| Demo video | Up to 3 minutes, screen recording only, on a project of your own. Show something being caught, what your plugin kept and where it went. Host it anywhere (YouTube, Vimeo, Loom) and send the link. |
-| Work log | `.worklog/`, kept by your Claude as you work. `CLAUDE.md` sets it up; you don't write it by hand. Keep the Work log section of `CLAUDE.md` as it came. |
-| Git history | Keep it as it is: don't squash, rebase or force-push. |
+The plugin makes **no network requests and no separate model or API calls**. Memory writing, retrieval, expiry checks and enforcement all run locally in Python scripts. It uses the already running Claude Code session: a hook adds a short context note and Claude calls the local `remember`, `instruction` and `explain` tools (a local stdio server started from `solution/.mcp.json`). The unit suite runs with networking denied. Running Claude Code itself, and the live evaluation, use your account's normal Claude usage.
 
-We score your repo's main branch as it stands at the submission deadline.
+## Limitations
 
-Run `./check` and fix every FAIL before you submit. Submit your entry in the hackathons app.
+- Capture of agreements depends on Claude choosing to call `remember` after the hook's prompt; unusual phrasing may be missed.
+- Enforcement covers supported actions: direct invocation of a named command or script, and edits to a named file or folder. Equivalent actions it cannot recognise (for example a script that writes the file indirectly) are not blocked.
+- Conditions it cannot check stay active and uncertain rather than expiring.
+- macOS and Linux only; no Windows file locking.
+- Local results are local observations, not an official score.
 
-## Rules reminder
+## Test and demo
 
-- Solo.
-- Claude Code only: we run your plugin in Claude Code, on our account.
-- No client code or client data in your repo, your video or your examples.
-- Plain code: no obfuscation, and explain any network call in your README. We read every entry before we run it.
-- Your plugin may edit `CLAUDE.md`. In the final round, the person accepts every change your plugin proposes.
-- Your first commit comes after kick-off. Public templates and libraries are fine; your own earlier code isn't, unless it's a public plugin or skill you wrote that other people already use.
-- Deadline: Wed 9 Dec, 09:00 CET. Results come on Mon 14 Dec, 12:00 CET.
+```text
+python3 -B -m unittest discover -s solution/tests -q                # offline unit suite (run from the repo root)
+python3 -B solution/dev/accept.py offline --out /tmp/pdna-receipts     # J1-J6 scenarios through the real hooks, no account
+python3 -B solution/dev/accept.py live --out /tmp/pdna-receipts        # real Claude sessions; uses account usage
+claude plugin validate solution
+./check
+```
+
+Last full run on the submitted plugin tree: unit suite 91 tests passing, offline J1-J6 and controls passing, live 18 of 18 job trials plus the longer lifecycle, the secret trial and a local marketplace install passing, using `claude-opus-5-5` (about ten minutes). Earlier failed live trials were repaired and rerun on new revisions; their receipts are not part of that run.
+
+Screen demo: `python3 -B solution/dev/demo.py walkthrough` creates a synthetic "label desk" project outside this repo and walks through each behaviour in real sessions started with `./try-plugin`. `solution/dev/fixture.py` generates the practice project.
+
+## Repository layout
+
+```text
+solution/            the plugin (hooks, scripts, tests, dev harness, MCP config)
+.claude-plugin/      marketplace entry pointing at ./solution
+.worklog/            work log kept during the build
+try-plugin, check    organizer helpers, unchanged
+```
