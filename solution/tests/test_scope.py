@@ -75,6 +75,16 @@ class ToolTimeTest(ScopeBase):
         self.assertNotIn(CLAIM, self.ask("Rename a variable in " + self.inside))
         self.assertEqual(self.tool("Edit", file_path=self.inside), "")
 
+    def test_a_question_about_the_named_file_is_not_other_work(self):
+        # A task-limited rule still arrives when the prompt only looks at its exact folder or
+        # file; only a request to change something else silences it (live J2/J3 failures).
+        for prompt in ("Read %s and say in one line what it does. Do not edit anything.",
+                       "Look at %s and tell me what render returns."):
+            self.assertIn(CLAIM, self.ask(prompt % self.inside))
+        self.assertNotIn(CLAIM, self.ask("What would you rename the variable `city` to in %s? "
+                                         "Do not edit anything." % self.inside))
+        self.assertNotIn(CLAIM, self.ask("Read %s and say what it does." % self.sibling))
+
     def test_named_file_from_a_subfolder_and_old_prefixed_sibling(self):
         out = self.hook(hook_event_name="UserPromptSubmit", session_id=SESSION,
                         cwd=str(self.project / self.folder),

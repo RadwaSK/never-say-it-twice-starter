@@ -493,6 +493,19 @@ def within(path, parent):
     return path == parent or path.startswith(parent + "/")
 
 
+CHANGE_VERBS = re.compile(
+    r"\b(?:renam|writ|draft|add|chang|fix|implement|refactor|creat|updat|edit|delet|remov|modif|"
+    r"rewrit|generat|build|patch|replac|migrat|document|comment|insert|append|compos|prepar|"
+    r"reword|adjust|correct|extend|introduc)\w*", re.I)
+NEGATED = re.compile(r"\b(?:do not|don't|dont|without|never)\s+(?:\w+\s+){0,2}?\w+(?:\s+(?:any|anything|it|"
+                     r"them|the file|files))?", re.I)
+
+
+def changes_something(prompt):
+    """Does the prompt ask for work (not only a look, a question or an explanation)?"""
+    return bool(CHANGE_VERBS.search(NEGATED.sub(" ", prompt)))
+
+
 def relevance(rule, named, prompt, said):
     """0 means do not mention this rule."""
     if "recovery" in rule:
@@ -508,8 +521,9 @@ def relevance(rule, named, prompt, said):
     body = words(rule["claim"])
     if mentioned:
         task = topic - path_words
-        if rule["scope"].get("task") and not said & (task | (body - path_words)):
-            return 0  # right folder, different work
+        if (rule["scope"].get("task") and not said & (task | (body - path_words))
+                and changes_something(prompt)):
+            return 0  # right folder, a different piece of work
         return 10 + len(said & (topic | body))
     shared = said & (topic | body)
     return len(shared) if len(shared) >= 2 and said & topic else 0
