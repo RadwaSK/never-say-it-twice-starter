@@ -52,6 +52,9 @@ Reading, searching or merely mentioning the command never matches; a retired rul
 |---|---|---|---|---|
 | `<project>/.projectdna/memory.json` | plugin | Rules: topic key, claim, status, speaker/role, UTC time, source description with project-relative locator, reason, scope (`whole_project`, paths, task), end condition and evidence, enforcement counters, learned command fixes, history | Kept until you delete it; retired rules stay as labelled history | `rm -r .projectdna` |
 | `<project>/.projectdna/memory.lock` | plugin | Empty advisory lock file | Same | same |
+| `<project>/.projectdna/sessions.json` | plugin | Session identifiers and IDs of rules already shown to Claude; no prompt text | Updated as sessions use rules; bounded to the 20 most recent sessions | `rm -r .projectdna` |
+| `<project>/.projectdna/failures.json` | plugin | Recent unresolved command failures: sanitized command, project-relative folder, failure class and time; no command output | Updated as failures are matched with successful corrections; entries expire after one hour and are capped at 12 | same |
+| `<project>/.projectdna/enforcement.json` | plugin | Per-rule violation counters and tool-call identifiers used to warn and deny repeated prohibited actions | Updated on matching violation attempts; capped at 100 bindings | same |
 | `<project>/.projectdna/.gitignore` | plugin | The line `*`, so the store is not committed | Same | same |
 | `<project>/.projectdna/.memory-*.tmp` | plugin | Temporary file for an atomic replace | Removed after each write; only a killed writer leaves one, cleaned at the next write | same |
 | `<project>/CLAUDE.md` or a nested `CLAUDE.md` (also `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*`) | you; plugin edits one line | The current line for a rule recorded with `instruction`. Same-directory `.pdna-edit-*.tmp` while writing | Normal project file; your VCS tracks it | edit or `git checkout` |
